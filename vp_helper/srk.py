@@ -7,18 +7,18 @@ import re
 from urllib.parse import urlsplit
 
 from .models import Cell, Contest, Submission, TeamScore, VPError
-from .parsing import timestamp
+from .parsing import directory_name, timestamp
 from .scoring import score_submissions, verdict
 
 
 def source_url(contest: Contest) -> str | None:
-    match = re.fullmatch(r"(20\d{2}) CCPC ([A-Za-z][A-Za-z .-]*) Reg", contest.name)
+    match = re.fullmatch(r"(20\d{2}) (ICPC|CCPC) ([A-Za-z][A-Za-z .-]*) Reg", contest.name)
     if not match:
         return None
-    year, site = match.groups()
+    year, kind, site = match.groups()
+    kind = kind.lower()
     slug = re.sub(r"[ .-]+", "", site.lower())
-    return ("https://raw.githubusercontent.com/algoux/srk-collection/master/official/ccpc/ccpc"
-            + year + "/ccpc" + year + slug + ".srk.json")
+    return f"https://raw.githubusercontent.com/algoux/srk-collection/master/official/{kind}/{kind}{year}/{kind}{year}{slug}.srk.json"
 
 
 def _seconds(value) -> float:
@@ -38,6 +38,52 @@ def _names(value) -> list[str]:
         if names:
             return names
     raise ValueError("missing SRK identity")
+
+
+def xcpcio_final_rows(data: dict, metadata: dict, contest: Contest) -> list[TeamScore]:
+    """Cross-check an XCPCIO roster against its separately published SRK final."""
+    from .originals import identity
+    try:
+        info = data["contest"]
+        ordering = data["sorter"]
+        if (directory_name(_names(info["title"])) != contest.name or timestamp(info["startAt"]) != metadata["original_start"]
+                or _seconds(info["duration"]) != contest.rules.duration or ordering["algorithm"] != "ICPC"
+                or _seconds(ordering["config"]["penalty"]) != 60 * contest.rules.penalty_minutes
+                or [p["alias"] for p in data["problems"]] != list(contest.problems)):
+            raise ValueError("different contest")
+        remaining = {team["id"]: team for team in metadata["teams"]}
+        if not remaining or len(remaining) != len(metadata["teams"]):
+            raise ValueError("duplicate or missing roster")
+        final = []
+        for row in data["rows"]:
+            user = row["user"]
+            team = remaining.pop(str(user["id"]))
+            label = _names(user["organization"])[0] + " - " + _names(user["name"])[0]
+            members = [_names(m["name"])[0] for m in user.get("teamMembers", [])]
+            if members:
+                label += " - " + ", ".join(members)
+            if identity(label) != identity(team["name"]) or user["official"] is not team["official"]:
+                raise ValueError("different team")
+            cells = {}
+            for problem, status in zip(contest.problems, row["statuses"], strict=True):
+                result, tries = status.get("result"), status.get("tries", 0)
+                if type(tries) is not int or tries < 0 or result not in (None, "AC", "FB", "RJ", "WA") or bool(tries) != bool(result):
+                    raise ValueError("unsupported final result")
+                solved = result in ("AC", "FB")
+                at = _seconds(status["time"]) if solved else None
+                if solved and at >= contest.rules.duration:
+                    raise ValueError("out-of-window solve")
+                cells[problem] = Cell(tries, 0, solved, int(at // 60) if solved else None)
+            score = TeamScore(team["id"], team["name"], cells, eligible=team["official"],
+                              penalty_minutes=contest.rules.penalty_minutes)
+            if (score.solved, score.penalty * 60) != (row["score"]["value"], _seconds(row["score"]["time"])):
+                raise ValueError("different score or penalty")
+            final.append(score)
+        if remaining:
+            raise ValueError("incomplete final standings")
+        return final
+    except (KeyError, TypeError, ValueError, VPError) as exc:
+        raise VPError("The published SRK final does not match the original contest, roster or scores.") from exc
 
 
 def metadata(data: dict, contest: Contest, source: str) -> dict:

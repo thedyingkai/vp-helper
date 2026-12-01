@@ -108,6 +108,14 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
                 return selected
         raise ValueError("unsupported localized name")
 
+    def flag(team, field):
+        value = team.get(field)
+        if value is None:
+            return None
+        if type(value) not in (bool, int) or value not in (0, 1):
+            raise ValueError("invalid eligibility flag")
+        return bool(value)
+
     try:
         duration = int(at(config["end_time"]) - at(config["start_time"]))
         penalty = int(config["penalty"])
@@ -134,19 +142,22 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
         for key, team in items:
             group = set(team.get("group", [])) & {"official", "unofficial"}
             provincial_flags = set(team.get("group", [])) & {"official", "guest", "unofficial"}
+            formal, starred = flag(team, "official"), flag(team, "unofficial")
+            if formal is not None and formal == starred:
+                raise ValueError("inconsistent eligibility flags")
             if provincial and provincial_flags:
                 if len(provincial_flags) != 1:
                     raise ValueError("ambiguous provincial division")
                 division = next(iter(provincial_flags))
-                if division == "unofficial" and team.get("official") is True:
+                if division == "unofficial" and formal is True:
                     raise ValueError("inconsistent starred eligibility")
-                if division != "unofficial" and team.get("unofficial") is True:
+                if division != "unofficial" and starred is True:
                     raise ValueError("inconsistent starred eligibility")
                 official = division != "unofficial" and selected in (division, "all")
-            elif isinstance(team.get("official"), bool):
-                official = team["official"]
-            elif isinstance(team.get("unofficial"), bool):
-                official = not team["unofficial"]
+            elif formal is not None:
+                official = formal
+            elif starred is not None:
+                official = not starred
             elif len(group) == 1:
                 official = "official" in group
             else:
@@ -174,6 +185,9 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
                 "problem_ids": {str(p.get("id", i)): p["label"] for i, p in enumerate(config["problems"])} if config.get("problems") else {str(i): label for i, label in enumerate(labels)},
                 "source": source, "teams": projected,
                 "medals": config.get("medal", {}).get("official") if isinstance(config.get("medal"), dict) else None}
+        if any(type(team.get(field)) is int for team in team_values for field in ("official", "unofficial")):
+            result["legacy_team_flags"] = True
+            result["original_start"] = at(config["start_time"])
         if provincial:
             title = name(config["contest_name"])
             source_name = provincial_name(title)
@@ -326,28 +340,36 @@ def cache_path(kind: str, source: str) -> Path:
 
 
 def archive_submissions(runs: list, metadata: dict, contest: Contest) -> list[Submission]:
-    """XCPCIO run timestamps are milliseconds relative to the original start."""
+    """Read current millisecond runs or the legacy anonymous event list in seconds."""
     if not isinstance(runs, list):
         raise VPError("The original archive did not provide a submission event list.")
     teams = {str(t["id"]) for t in metadata["teams"]}
     problems = metadata.get("problem_ids") or {str(i): label for i, label in enumerate(metadata["problems"])}
     result = []
     seen = set()
+    legacy = bool(runs and metadata.get("legacy_team_flags") and all(
+        isinstance(r, dict) and "id" not in r and "submission_id" not in r
+        and r.get("status") in ("ACCEPTED", "REJECTED") for r in runs))
+    minute_precision = legacy and all(type(r.get("timestamp")) is int and r["timestamp"] % 60 == 0 for r in runs)
     try:
-        for run in runs:
+        for index, run in enumerate(runs, 1):
             team = str(run["team_id"])
             # Some exports include organizer/judge-account submissions. The
             # original roster defines participants; full scoreboard validation
             # still requires every participant's scoring events to agree.
             if team not in teams:
                 continue
-            sid = str(run.get("submission_id", run.get("id", "")))
+            sid = str(index if legacy else run.get("submission_id", run.get("id", "")))
             problem = problems[str(run["problem_id"])]
-            at = float(run["timestamp"]) / 1000
+            at = float(run["timestamp"]) if legacy else float(run["timestamp"]) / 1000
+            if minute_precision:
+                # The published minute has no seconds. Release it at the end of
+                # that minute unless an exact original timestamp is verified.
+                at = min(at + 59.999, contest.rules.duration - 0.001) if 0 <= at < contest.rules.duration else at
             if (not sid or (team, sid) in seen or problem not in contest.problems
                     or not math.isfinite(at) or not 0 <= at < contest.rules.duration):
                 raise ValueError("invalid event identity or time")
-            status = verdict(run["status"])
+            status = "WRONG-ANSWER" if legacy and run["status"] == "REJECTED" else verdict(run["status"])
             if status in ("PENDING", "TOO-LATE"):
                 raise ValueError("the original events are not final")
             seen.add((team, sid))
@@ -388,6 +410,55 @@ def cache_archive_submissions(metadata: dict, submissions: list[Submission]) -> 
     write_json(cache_path("runs", source), {"source": source, "runs": [
         {"id": s.id, "team_id": s.team, "problem_id": ids[s.problem],
          "timestamp": s.time * 1000, "status": s.verdict} for s in submissions]})
+
+
+def _original_run_times(web, contest: Contest, events: list[Submission]) -> list[Submission]:
+    # Last publisher snapshot before origin-data was removed in board-data#44.
+    archive = "c0bc71b07839670c61dfbfb7e7758f205dea1aa1"
+    path = archive_path(contest)
+    if not path:
+        return events
+    url = f"https://raw.githubusercontent.com/xcpcio/board-data/{archive}/origin-{path}/raw/runs.js"
+    try:
+        response = web.get(url, timeout=(5, 12))
+        response.raise_for_status()
+        literal = re.fullmatch(r"\s*var\s+runs\s*=\s*\[(.*)\]\s*;\s*", response.text, re.S)
+        if literal is None:
+            return events
+        rows = json.loads("[" + literal[1].rstrip().removesuffix(",") + "]")
+        exact = []
+        for event, (team, problem, millis, result) in zip(events, rows, strict=True):
+            at = millis / 1000
+            if (not 0 <= at < contest.rules.duration or not math.isfinite(at)
+                    or (str(team), problem, int(at // 60), {"AC": "CORRECT", "NO": "WRONG-ANSWER"}[result])
+                    != (event.team, event.problem, int(event.time // 60), event.verdict)):
+                return events
+            exact.append(replace(event, time=at))
+        return exact
+    except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError):
+        return events
+
+
+def legacy_regional_replay(web, contest: Contest, metadata: dict):
+    from . import srk
+    source = srk.source_url(contest)
+    if not source:
+        raise VPError("The original region has no supported published final standings.")
+    path = cache_path("srk", source)
+    cached = read_json(path)
+    data = cached.get("ranklist") if cached.get("source") == source else None
+    if data is None:
+        data = archive_json(web, source)
+    final = srk.xcpcio_final_rows(data, metadata, contest)
+    events = load_archive_submissions(contest, metadata, web=web)
+    if events and all(round(e.time * 1000) % 60000 == 59999 for e in events):
+        events = _original_run_times(web, contest, events)
+    replay = OriginalReplay(contest, metadata["teams"], events, final)
+    classify(final, contest, metadata)
+    cache_archive_submissions(metadata, events)
+    if not cached:
+        write_json(path, {"source": source, "ranklist": data})
+    return replay
 
 
 class OriginalReplay:

@@ -18,7 +18,7 @@ from rich.table import Table
 from rich import box
 
 from .models import Contest, Reference, Submission, VPError
-from .browser_login import browser_fields, is_ucup_team, refresh_browser_account
+from .browser_login import browser_fields, is_ucup_team, refresh_browser_account, resolve_qoj_account
 from .history_lines import enrich_history
 from .parsing import UCUP_HOST, contest_url, contest_id_url
 from .receipts import ReceiptReader
@@ -41,14 +41,24 @@ def adapter(url: str, config: dict):
     return Gym(canonical, config.get(platform, config.get("gym", {})))
 
 
-def load_account(platform: str) -> dict:
+def load_account(platform: str, *, discover_qoj: bool = False) -> dict:
     path = config_directory() / "config.json"
     config = read_json(path)
     key = "gym" if platform == "cf" and "cf" not in config else platform
     account = config.setdefault(key, {})
     before = dict(account)
     diagnostics: list[str] = []
-    refresh_browser_account(platform, account, diagnostics=diagnostics)
+    if discover_qoj:
+        if account.get("cookie_source") == "manual" and not account.get("cookie") and sys.stdin.isatty():
+            account["cookie"] = getpass.getpass("QOJ login Cookie: ").strip()
+        if not resolve_qoj_account(account, diagnostics):
+            details = "\n".join("  - " + reason for reason in dict.fromkeys(diagnostics))
+            hint = ("Update qoj.cookie in ~/.config/vp/config.json."
+                    if account.get("cookie_source") == "manual" else "Sign in to QOJ in Firefox.")
+            raise VPError("Could not identify the signed-in QOJ account. " + hint
+                          + ("\n" + details if details else ""))
+    else:
+        refresh_browser_account(platform, account, diagnostics=diagnostics)
     if account != before:
         write_json(path, config)
     if not account.get("cookie") and account.get("cookie_source") != "manual":
@@ -195,33 +205,38 @@ def prepare_start(url: str) -> tuple[Path, dict]:
     state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     pointer = state_root / ("current-ucup.json" if official else "current.json")
     with file_lock(state_root / "start.lock"):
+        api = None
         current = read_json(pointer)
         if current:
             old = read_json(Path(current["state_path"]))
-            running = (old.get("status") != "complete" and time.time() < old.get("start_time", 0)
+            running = (old.get("status") not in ("complete", "stopped") and time.time() < old.get("start_time", 0)
                        + old.get("contest", {}).get("rules", {}).get("duration", 0))
             # A reboot removes tmux sessions, but an ongoing VP can still be
             # resumed from its saved state; start() recreates the missing session.
             saved_url = old.get("url")
             if saved_url and old.get("contest", {}).get("platform") == "qoj":
                 saved_url = contest_url(saved_url, for_vp=True)[2]
-            if saved_url == canonical and (running or tmux_exists(old.get("tmux_session", ""))):
+            if saved_url == canonical and old.get("status") != "stopped" and (running or tmux_exists(old.get("tmux_session", ""))):
                 # A resumed session still needs a usable local submission file;
                 # refreshing it never starts or resets the native participation.
-                config = load_account(platform)
+                config = load_account(platform, discover_qoj=True) if platform == "qoj" else load_account(platform)
                 api = adapter(canonical, config)
-                if api.handle != old.get("handle"):
-                    raise VPError("The configured account changed; restore this VP's account before resuming it.")
-                directory = Path(old["directory"])
-                directory.mkdir(parents=True, exist_ok=True)
-                configure_submit(api, Contest.from_dict(old["contest"]), directory)
-                bind_submit_context(directory, Path(current["state_path"]), old)
-                return Path(current["state_path"]), old
+                if api.handle == old.get("handle"):
+                    directory = Path(old["directory"])
+                    directory.mkdir(parents=True, exist_ok=True)
+                    configure_submit(api, Contest.from_dict(old["contest"]), directory)
+                    bind_submit_context(directory, Path(current["state_path"]), old)
+                    return Path(current["state_path"]), old
+                if running or platform != "qoj":
+                    raise VPError(f"This session belongs to {old.get('handle')}. The signed-in account is {api.handle}.")
             if running:
                 name = "An official UCup session" if official else "A native VP"
                 raise VPError(f"{name} is already running at {old.get('url')}. Open that contest's URL to resume it.")
-        config = load_account(platform)
-        api = adapter(canonical, config)
+        if api is None:
+            config = load_account(platform, discover_qoj=True) if platform == "qoj" else load_account(platform)
+            api = adapter(canonical, config)
+        if platform == "qoj":
+            console.print(f"QOJ account: {api.handle}", markup=False)
         console.print("Reading contest information…", markup=False)
         contest = api.prepare()
         root = desktop()

@@ -55,6 +55,8 @@ UCup 的 `All teams` 使用原站合并榜上全部可见的队伍，包含原�
 
 先在 Ubuntu 的 Firefox 登录 QOJ 或 Codeforces，再运行比赛命令。`vp` 和内置 `submit` 自动读取 Firefox 的登录状态，并通过网站导航中的登录用户核对账号；未填写 handle 时也可以从已验证的浏览器登录自动取得。Codeforces / Gym 的 API key 与 API secret 仍在首次使用时配置。配置保存在 `~/.config/vp/config.json`，权限为 600；也可以参考 `config.example.json` 填写。`cf` 与 `gym` 默认共用 Codeforces 配置。
 
+个人 QOJ 换号时，在 Firefox 登录新账号，再运行 `vp qoj ID`。终端会显示 QOJ 确认的用户名，新场次和提交使用这个账号，无需修改 `handle`。手动配置 Cookie 时，用户名也从该 Cookie 对应的 QOJ 登录中取得。恢复进行中的场次会核对最初的参赛账号。
+
 自动读取支持 Firefox 的旧目录 `~/.mozilla/firefox`、XDG 目录（默认 `~/.config/mozilla/firefox`，也支持自定义 `XDG_CONFIG_HOME`）、Ubuntu Snap 和 Flatpak 目录，读取该网站的持久 Cookie 和最新会话恢复记录；其他网站及容器、隐私会话不参与导入。Firefox 开着并锁住 Cookie 数据库时，程序会在私有临时目录读取包含 WAL 日志的一致快照，读取后立即删除，保留刚保存的登录和浏览器验证信息。程序只读取浏览器文件。验证通过后将登录数据保存到本地配置，账号不匹配或网络验证失败时保留原配置。GET 遇到登录过期或浏览器验证页（包括 HTTP 403）会重新读取并验证一次；仍受阻时明确提示在 Firefox 完成网站验证。普通访问拒绝保留 HTTP 错误，不反复重试；启动 VP 和提交代码的 POST 不自动重发。Firefox 尚未保存新会话时稍候再运行命令，或登录时勾选“记住我”。
 
 登录过期时，在 Firefox 重新登录同一个账号，再运行原命令即可，无需复制 Cookie。多 Firefox 配置可在对应平台账号中指定 `firefox_profile` 为该 profile 的完整路径；sudo 启动时默认使用原普通用户的 Firefox。root 与普通用户的应用配置仍分别保存，root 使用 `/root/.config/vp/config.json`，普通用户使用自己的 `~/.config/vp/config.json`。
@@ -90,6 +92,8 @@ QOJ 已完成真实账号联调，包括南京与香港的正式排名、奖项�
 ## 赛时排名与统计
 
 首次运行比赛命令时，程序根据平台 ID 读取比赛信息，自动获取该场原赛资格、榜单和提交记录。有完整原赛提交记录时，先用它重算终榜，与平台每支队伍的每题结果和罚时核对，再按 VP 当前时间每秒回放原赛成绩，计算当前排名与统计。QOJ 使用 XCPCIO 或 SRK 原赛记录；CF 原生参赛队伍使用官方 API 提交记录，导入 ghost 仍须匹配原赛资格和记录。
+
+部分早期区域赛的 QOJ 导入榜省略了零提交队伍。例如 2022 杭州站会使用 XCPCIO 的完整名单和提交记录，逐队核对 SRK 终榜的资格、题目结果和罚时。原始记录保留到秒时，面板按原始秒数回放。只有分钟记录时，面板等该分钟结束再计入提交。
 
 有待判提交时，在上一轮查询返回后约 2 秒再次查询本人判定；其余时间约 5 秒，网络故障时退避重试。平台榜单约 30 秒重新核对；这些间隔不包含网络耗时。CF 请求统一遵守 API 限速。
 

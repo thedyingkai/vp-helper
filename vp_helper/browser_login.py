@@ -29,7 +29,7 @@ _lock = threading.Lock()
 
 @dataclass
 class BrowserCookies:
-    profile: Path
+    profile: Path | None
     cookie: str = field(repr=False)
 
 
@@ -307,12 +307,13 @@ def _verify(platform: str, candidate: BrowserCookies, expected: str, *, diagnost
         selector = "ul.nav-pills, .navbar, nav, header, .nav-item.dropdown .dropdown-menu" if qoj_style else "#header"
         prefix = "/user/profile/" if qoj_style else "/profile/"
         links = [a for header in soup.select(selector) for a in header.select("a[href]")]
-        handles = {urlsplit(a.get("href", "")).path[len(prefix):].rstrip("/")
-                   for a in links
-                   if urlsplit(a["href"]).path.startswith(prefix)}
-        if platform == "ucup":
-            handles.update(qoj_account_name(node) for node in soup.select("ul.nav-pills .uoj-username"))
-            handles.discard("")
+        profiles = [urlsplit(a["href"]) for a in links]
+        handles = {link.path[len(prefix):].rstrip("/") for link in profiles
+                   if link.hostname in (None, host) and link.path.startswith(prefix)}
+        if qoj_style:
+            handles.update(qoj_account_name(node) for node in soup.select("ul.nav-pills .uoj-username")
+                           if urlsplit(node.get("href", "")).hostname in (None, host))
+        handles.discard("")
         if not handles:
             if any(urlsplit(a["href"]).path in ("/login", "/enter") for a in links):
                 _diagnose(diagnostics, f"{host} reports that the saved Firefox session is not logged in.")
@@ -340,8 +341,10 @@ def _verify(platform: str, candidate: BrowserCookies, expected: str, *, diagnost
         if not cookie:
             _diagnose(diagnostics, "The Firefox account was identified, but no usable login cookies remained.")
             return None
-        return {"cookie": cookie, "handle": expected or handles.pop(),
-                "cookie_source": "firefox", "firefox_profile": str(candidate.profile)}
+        verified = {"cookie": cookie, "handle": expected or handles.pop()}
+        if candidate.profile is not None:
+            verified.update(cookie_source="firefox", firefox_profile=str(candidate.profile))
+        return verified
     except Exception as exc:
         # Do not replace a configured session on network failure or another login.
         # Exception text can contain request headers, so report only its type.
@@ -372,6 +375,26 @@ def refresh_browser_account(platform: str, account: dict, *, force: bool = False
                     _cache[key] = (time.monotonic(), verified)
                 else:
                     _cache.pop(key, None)
+        if verified:
+            account.update(verified)
+            return True
+    return False
+
+
+def resolve_qoj_account(account: dict, diagnostics: list[str]) -> bool:
+    """Select the owner of the current login before binding a new personal VP."""
+    source = account.get("cookie_source")
+    if source != "manual":
+        # The saved handle describes the previous login. Monitors and submit
+        # still call refresh_browser_account with their bound handle.
+        current = {**account, "handle": ""}
+        if refresh_browser_account("qoj", current, force=True, diagnostics=diagnostics):
+            account.update(current)
+            return True
+        if source == "firefox":
+            return False
+    if account.get("cookie"):
+        verified = _verify("qoj", BrowserCookies(None, account["cookie"]), "", diagnostics=diagnostics)
         if verified:
             account.update(verified)
             return True

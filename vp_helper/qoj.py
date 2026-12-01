@@ -12,7 +12,7 @@ import requests
 
 from .http import WebSession, form_values
 from .models import Cell, Contest, Reference, Rules, Submission, TeamScore, VPError
-from .originals import OriginalReplay, cache_archive_submissions, classify, eligibility_lookup, identity, load_archive_submissions, load_metadata, lookup_team
+from .originals import OriginalReplay, cache_archive_submissions, classify, eligibility_lookup, identity, legacy_regional_replay, load_archive_submissions, load_metadata, lookup_team
 from .parsing import ccpc_reveal_count, directory_name, js_value, medals_from_html, qoj_account_name, seconds, timestamp
 from .provincial import provincial_parts, ranking_group
 from .scoring import verdict
@@ -36,6 +36,7 @@ class QOJ:
         self._replay = None
         self._replay_error = ""
         self._next_replay_attempt = 0.0
+        self._next_legacy_attempt = 0.0
         self._public_web = None
 
     def _page(self, suffix: str = "", **params) -> BeautifulSoup:
@@ -596,6 +597,15 @@ class QOJ:
         original = replace(contest, rules=replace(contest.rules, duration=duration))
         if self._replay is not None:
             return self._replay.at(contest, elapsed, released=released)
+        if metadata.get("legacy_team_flags") and time.monotonic() >= self._next_legacy_attempt:
+            try:
+                self._replay = legacy_regional_replay(public_web, original, metadata)
+            except VPError as exc:
+                self._replay_error = str(exc)
+                self._next_legacy_attempt = time.monotonic() + 120
+            else:
+                contest.medals = original.medals
+                return self._replay.at(contest, elapsed, released=released)
         # Imported ghosts contain final totals. Validate a separate original
         # event stream against those totals before exposing any partial scores.
         if fetch_final:
