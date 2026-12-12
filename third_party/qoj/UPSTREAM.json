@@ -8,6 +8,7 @@
     "Server-confirmed submission IDs and immediate pending notifications to the VP monitor",
     "curl_cffi transport for Cloudflare, with CurlMime for the multipart submission that curl_cffi's files= cannot express",
     "Resolve contest configuration beside the source or in its parent directories, with explicit missing or conflicting configuration errors",
-    "Refresh a verified same-account Firefox login before submitting"
+    "Refresh a verified same-account Firefox login before submitting",
+    "Follow UCup statement language redirects and submit through the answer form for the same contest and problem"
   ]
 }

@@ -113,6 +113,15 @@ def post_form(session, url, fields, **options):
     return session.post(url, files=fields, allow_redirects=False, timeout=(10, 40), **options)
 
 
+def check_ucup_problem(problem_url: str, target_url: str) -> None:
+    problem = urlsplit(problem_url)
+    target = urlsplit(target_url)
+    # UCup redirects a problem to its selected statement language.
+    path = re.escape(problem.path) + r'(?:/statement/[A-Za-z0-9_-]+)?/?'
+    if target[:2] != problem[:2] or not re.fullmatch(path, target.path):
+        raise SystemExit('UCup did not return the requested contest problem.')
+
+
 def submit(url: str, lang: str, code: str, problem: str) -> None:
     if _IMPERSONATE:
         # curl_cffi bundles libcurl-impersonate and supplies browser headers
@@ -132,18 +141,25 @@ def submit(url: str, lang: str, code: str, problem: str) -> None:
     if isinstance(response.url, str) and urlsplit(response.url).path in ('/login', '/enter'):
         site = 'UCup with your team account' if platform == 'ucup' else 'QOJ'
         raise SystemExit(f'Login expired. Sign in to {site} in Firefox, then run submit again.')
-    if platform == 'ucup' and urlsplit(response.url)[:3] != urlsplit(url)[:3]:
-        raise SystemExit('UCup did not return the requested contest problem.')
-
     parser = LexborHTMLParser(response.text)
-    token_node = parser.css_first('input[name="_token"]')
-    dynamic_token = ''
+    post_url = url
+    token_scope = parser
+    if platform == 'ucup':
+        check_ucup_problem(url, response.url)
+        form = parser.css_first('form#form-answer')
+        if form is not None:
+            if (form.attributes.get('method') or '').lower() != 'post':
+                raise SystemExit('UCup did not provide a POST answer form for this problem.')
+            post_url = urljoin(response.url, form.attributes.get('action') or '')
+            check_ucup_problem(url, post_url)
+            token_scope = form
+        elif urlsplit(response.url).path != urlsplit(url).path or parser.css_first('form') is not None:
+            raise SystemExit('UCup did not provide an answer form for this problem.')
 
-    if token_node:
-        dynamic_token = token_node.attributes.get('value', '')
-
+    token_node = token_scope.css_first('input[name="_token"]')
+    dynamic_token = token_node.attributes.get('value') if token_node is not None else None
     if not dynamic_token:
-        raise RuntimeError('Failed to get token')
+        raise SystemExit('The problem page did not provide a submission token.')
 
     # Some QOJ versions redirect to the submissions list instead of to an
     # assigned ID. Capture the old IDs so an old submission cannot look new.
@@ -165,14 +181,14 @@ def submit(url: str, lang: str, code: str, problem: str) -> None:
     }
 
     origin = 'https://' + urlsplit(contest_base_url).netloc
-    options = {'headers': {'Origin': origin, 'Referer': url, 'Sec-Fetch-Site': 'same-origin'}} if platform == 'ucup' else {}
+    options = {'headers': {'Origin': origin, 'Referer': response.url, 'Sec-Fetch-Site': 'same-origin'}} if platform == 'ucup' else {}
     submitted_at = time.time()
     try:
-        submit_response = post_form(session, url, payload_files, **options)
+        submit_response = post_form(session, post_url, payload_files, **options)
     except _RequestException:
         raise SystemExit('Server confirmation unavailable. Check the submissions page before retrying.') from None
     sid = qoj_submission_id(submit_response, origin)
-    target = urljoin(url, submit_response.headers.get('Location', ''))
+    target = urljoin(post_url, submit_response.headers.get('Location', ''))
     destination = urlsplit(target)
     if (sid is None and previous is not None and submit_response.status_code in (302, 303)
             and destination.netloc == urlsplit(origin).netloc and destination.scheme == 'https'

@@ -5,7 +5,7 @@
  '''
  Requirements for contest.json
  
-@@ -12,10 +13,30 @@
+@@ -12,10 +13,33 @@
  '''
  
  import sys
@@ -28,17 +28,20 @@
 +    _IMPERSONATE = None
 +
 +import time
++from http.cookies import SimpleCookie
  from pathlib import Path
++import re
 +from urllib.parse import urljoin, urlsplit
  from selectolax.lexbor import LexborHTMLParser
 +from vp_helper.receipts import qoj_id_from_list, qoj_submission_id, qoj_submission_ids, record_receipt
 +from vp_helper.models import VPError
 +from vp_helper.submit_context import submission_configuration
-+from vp_helper.browser_login import refresh_submission_login
++from vp_helper.browser_login import is_ucup_team, refresh_submission_login
++from vp_helper.parsing import UCUP_HOST
  
  LANG_MAPPING = {
      '.cpp': 'C++20',
-@@ -23,8 +44,28 @@
+@@ -23,8 +47,35 @@
      '.py': 'PyPy3',
  }
  
@@ -56,20 +59,27 @@
 +try:
 +    source = Path(sys.argv[1]) if __name__ == '__main__' else None
 +    config_path, contest = submission_configuration(source)
-+    if contest.get('platform') not in (None, 'qoj'):
-+        raise VPError('This directory is not configured for QOJ submissions.')
++    platform = contest.get('platform') or 'qoj'
++    if platform not in ('qoj', 'ucup'):
++        raise VPError('This directory is not configured for QOJ or UCup submissions.')
 +    missing = [key for key in ('name', 'base_url', 'problems', 'offset', 'user_agent', 'cookie')
 +               if key not in contest]
 +    if missing:
 +        raise VPError(f'{config_path} is missing QOJ fields: ' + ', '.join(missing)
 +                      + '. Run vp qoj ID to regenerate the submission configuration.')
-+    refresh_submission_login(config_path, contest, 'qoj')
++    target = urlsplit(contest['base_url'])
++    if platform == 'ucup' and (target.scheme != 'https' or target.netloc != UCUP_HOST
++                               or not re.fullmatch(r'/contest/[0-9]+', target.path) or target.query or target.fragment):
++        raise VPError('Regenerate the team submission configuration with ucup ID.')
++    refresh_submission_login(config_path, contest, platform)
++    if platform == 'ucup' and not is_ucup_team(contest.get('handle', '')):
++        raise VPError(f'Sign in to the UCup team account at https://{UCUP_HOST}/login, then run ucup ID.')
 +except VPError as exc:
 +    raise SystemExit('submit: ' + str(exc)) from None
  
  contest_name: str = contest['name']
  contest_base_url: str = contest['base_url']
-@@ -33,13 +74,52 @@
+@@ -33,23 +84,91 @@
  user_agent: str = contest['user_agent']
  cookie: str = contest['cookie']
  
@@ -80,7 +90,8 @@
 -        'Cookie': cookie,
 -    })
 -    response = session.get(url)
-+def post_form(session, url, fields):
+-
++def post_form(session, url, fields, **options):
 +    """POST a multipart form body.
 +
 +    requests accepts the files= mapping below, but curl_cffi rejects it outright
@@ -105,8 +116,17 @@
 +                             filename=spec[0], content_type=spec[2])
 +            else:
 +                mime.addpart(name=name, data=content)
-+        return session.post(url, multipart=mime, allow_redirects=False, timeout=(10, 40))
-+    return session.post(url, files=fields, allow_redirects=False, timeout=(10, 40))
++        return session.post(url, multipart=mime, allow_redirects=False, timeout=(10, 40), **options)
++    return session.post(url, files=fields, allow_redirects=False, timeout=(10, 40), **options)
++
++
++def check_ucup_problem(problem_url: str, target_url: str) -> None:
++    problem = urlsplit(problem_url)
++    target = urlsplit(target_url)
++    # UCup redirects a problem to its selected statement language.
++    path = re.escape(problem.path) + r'(?:/statement/[A-Za-z0-9_-]+)?/?'
++    if target[:2] != problem[:2] or not re.fullmatch(path, target.path):
++        raise SystemExit('UCup did not return the requested contest problem.')
 +
 +
 +def submit(url: str, lang: str, code: str, problem: str) -> None:
@@ -115,24 +135,45 @@
 +        # matching its TLS fingerprint; overriding the User-Agent would break
 +        # that disguise, so only the cookie is set here.
 +        session = requests.Session(impersonate=_IMPERSONATE)
-+        session.headers.update({'Cookie': cookie})
 +    else:
 +        session = requests.Session()
-+        session.headers.update({
-+            'User-Agent': user_agent,
-+            'Cookie': cookie,
-+        })
++        session.headers.update({'User-Agent': user_agent})
++    if platform == 'ucup':
++        for name, value in SimpleCookie(cookie).items():
++            session.cookies.set(name, value.value, domain=UCUP_HOST, path='/')
++    else:
++        session.headers.update({'Cookie': cookie})
 +    response = session.get(url, timeout=(10, 40))
 +    response.raise_for_status()
 +    if isinstance(response.url, str) and urlsplit(response.url).path in ('/login', '/enter'):
-+        raise SystemExit('QOJ login expired. Log in to QOJ in Firefox, then run submit again.')
- 
++        site = 'UCup with your team account' if platform == 'ucup' else 'QOJ'
++        raise SystemExit(f'Login expired. Sign in to {site} in Firefox, then run submit again.')
      parser = LexborHTMLParser(response.text)
-     token_node = parser.css_first('input[name="_token"]')
-@@ -50,6 +130,15 @@
- 
+-    token_node = parser.css_first('input[name="_token"]')
+-    dynamic_token = ''
+-
+-    if token_node:
+-        dynamic_token = token_node.attributes.get('value', '')
+-
++    post_url = url
++    token_scope = parser
++    if platform == 'ucup':
++        check_ucup_problem(url, response.url)
++        form = parser.css_first('form#form-answer')
++        if form is not None:
++            if (form.attributes.get('method') or '').lower() != 'post':
++                raise SystemExit('UCup did not provide a POST answer form for this problem.')
++            post_url = urljoin(response.url, form.attributes.get('action') or '')
++            check_ucup_problem(url, post_url)
++            token_scope = form
++        elif urlsplit(response.url).path != urlsplit(url).path or parser.css_first('form') is not None:
++            raise SystemExit('UCup did not provide an answer form for this problem.')
++
++    token_node = token_scope.css_first('input[name="_token"]')
++    dynamic_token = token_node.attributes.get('value') if token_node is not None else None
      if not dynamic_token:
-         raise RuntimeError('Failed to get token')
+-        raise RuntimeError('Failed to get token')
++        raise SystemExit('The problem page did not provide a submission token.')
 +
 +    # Some QOJ versions redirect to the submissions list instead of to an
 +    # assigned ID. Capture the old IDs so an old submission cannot look new.
@@ -145,7 +186,7 @@
  
  
      payload_files = {
-@@ -61,14 +150,29 @@
+@@ -61,14 +180,30 @@
          'submit-answer': (None, 'answer')
      }
  
@@ -157,14 +198,15 @@
 -    else:
 -        print('Submission failed.')
 -        print('Status code', submit_response.status_code)
++    origin = 'https://' + urlsplit(contest_base_url).netloc
++    options = {'headers': {'Origin': origin, 'Referer': response.url, 'Sec-Fetch-Site': 'same-origin'}} if platform == 'ucup' else {}
 +    submitted_at = time.time()
 +    try:
-+        submit_response = post_form(session, url, payload_files)
++        submit_response = post_form(session, post_url, payload_files, **options)
 +    except _RequestException:
 +        raise SystemExit('Server confirmation unavailable. Check the submissions page before retrying.') from None
-+    origin = 'https://' + urlsplit(contest_base_url).netloc
 +    sid = qoj_submission_id(submit_response, origin)
-+    target = urljoin(url, submit_response.headers.get('Location', ''))
++    target = urljoin(post_url, submit_response.headers.get('Location', ''))
 +    destination = urlsplit(target)
 +    if (sid is None and previous is not None and submit_response.status_code in (302, 303)
 +            and destination.netloc == urlsplit(origin).netloc and destination.scheme == 'https'
@@ -183,7 +225,7 @@
  
  
  def confirm(message: str) -> bool:
-@@ -82,7 +186,7 @@
+@@ -82,7 +217,7 @@
      if len(sys.argv) not in [2, 3]:
          print('Usage: submit code.cpp [-y]')
          sys.exit(-1)
@@ -192,7 +234,7 @@
      file_name = sys.argv[1]
      yes_by_default = False
      if len(sys.argv) == 3 and sys.argv[-1] == '-y':
-@@ -92,22 +196,24 @@
+@@ -92,22 +227,24 @@
      if not code_path.exists():
          print(f'Error: {file_name} does not exist')
          sys.exit(-1)
@@ -222,7 +264,7 @@
      print(f'  contest:     {contest_name}')
      print(f'  problem:     {problem}')
      print(f'  language:    {lang}')
-@@ -115,6 +221,6 @@
+@@ -115,6 +252,6 @@
  
      if yes_by_default or confirm('Do you want to continue?'):
          code = code_path.read_text('utf8')
