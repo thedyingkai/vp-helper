@@ -185,6 +185,10 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
                 "problem_ids": {str(p.get("id", i)): p["label"] for i, p in enumerate(config["problems"])} if config.get("problems") else {str(i): label for i, label in enumerate(labels)},
                 "source": source, "teams": projected,
                 "medals": config.get("medal", {}).get("official") if isinstance(config.get("medal"), dict) else None}
+        if not provincial:
+            # The preset is distinct from both an explicit allocation and a
+            # missing rule. Keep that distinction in the eligibility cache.
+            result["medal_rule"] = "ccpc" if config.get("medal") == "ccpc" else None
         if any(type(team.get(field)) is int for team in team_values for field in ("official", "unofficial")):
             result["legacy_team_flags"] = True
             result["original_start"] = at(config["start_time"])
@@ -210,9 +214,22 @@ def board_metadata(config: dict, teams: list | dict, contest: Contest, source: s
 
 def load_metadata(contest: Contest, *, web=None) -> dict:
     cached = contest.extra.get("original_eligibility") or read_json(cache_path("eligibility", contest.url))
-    if cached and (not provincial_parts(contest.name) or cached.get("ranking_group") == ranking_group(contest, cached)):
-        return cached
     paths = archive_paths(contest)
+    if cached and (not provincial_parts(contest.name) or cached.get("ranking_group") == ranking_group(contest, cached)):
+        # Older caches discarded string presets. Recover just the public rule
+        # without replacing the verified roster or making it depend on a refetch.
+        if ("medal_rule" not in cached and cached.get("medals") is None
+                and paths and paths[0].startswith("data/ccpc/")
+                and cached.get("source") == "https://raw.githubusercontent.com/xcpcio/board-data/main/" + paths[0]):
+            try:
+                with (nullcontext(web) if web is not None else requests.Session()) as public:
+                    config = archive_json(public, cached["source"] + "/config.json")
+                rules = board_metadata(config, [], contest, cached["source"])
+                if all(rules[k] == cached.get(k) for k in ("contest_name", "duration", "penalty_minutes", "problems", "problem_ids")):
+                    cached = {**cached, "medal_rule": rules["medal_rule"], "medals": rules["medals"]}
+            except (requests.RequestException, VPError, ValueError, TypeError, AttributeError):
+                pass
+        return cached
     if not paths:
         raise VPError("Original team eligibility is unavailable; starred teams cannot be verified.")
     original_error = None
@@ -268,6 +285,12 @@ def lookup_team(lookup: dict, name: str) -> dict | None:
         if starred is not None and not starred["official"]:
             return starred
     return team
+
+
+def _ccpc_medals(count: int, source: str) -> Medals:
+    # Round the cumulative 10%, 30% and 60% boundaries up, not each tier.
+    gold, silver, bronze = ((count * n + 9) // 10 for n in (1, 3, 6))
+    return Medals(gold, silver - gold, bronze - silver, source + "/config.json")
 
 
 def classify(rows: list[TeamScore], contest: Contest, metadata: dict | None = None) -> None:
@@ -332,6 +355,12 @@ def classify(rows: list[TeamScore], contest: Contest, metadata: dict | None = No
     if isinstance(medals, dict) and all(isinstance(medals.get(k), int) and medals[k] >= 0 for k in ("gold", "silver", "bronze")):
         source = metadata["source"] if metadata.get("source_format") == "srk" else metadata["source"] + "/config.json"
         contest.medals = Medals(medals["gold"], medals["silver"], medals["bronze"], source)
+    elif metadata.get("medal_rule") == "ccpc" and contest.medals is None:
+        # Final-only imports may not have a replay. Count participating official
+        # teams, including teams with only unsuccessful attempts.
+        count = sum(row.eligible and any(c.tries or c.solved for c in row.cells.values()) for row in rows)
+        if count:
+            contest.medals = _ccpc_medals(count, metadata["source"])
 
 
 def cache_path(kind: str, source: str) -> Path:
@@ -546,6 +575,15 @@ class OriginalReplay:
             at = math.nextafter(float(contest.rules.freeze_at), -math.inf)
         key = (at if contest.rules.problem_reveal_count and frozen else int(at)), frozen, released
         if key != self._cache_key:
+            if at == self.duration and not frozen:
+                metadata = contest.extra.get("original_eligibility", {})
+                if (metadata.get("medal_rule") == "ccpc" and not metadata.get("medals")
+                        and (contest.medals is None or contest.medals.source == metadata["source"] + "/config.json")):
+                    # The validated timeline also includes compile-only teams,
+                    # whose submissions do not appear in scored cells.
+                    count = sum(t["official"] and bool(self.events[str(t["id"])]) for t in self.teams)
+                    if count:
+                        contest.medals = _ccpc_medals(count, metadata["source"])
             self._cache = Reference(self._rows(contest, key[0], released=released),
                                     complete=True, statistics_complete=True, released=released,
                                     message="Scoreboard frozen" if key[1] else getattr(self, "source_message", "Original submissions replayed at VP time"), replay=self)
