@@ -18,6 +18,10 @@ from .provincial import provincial_parts, ranking_group
 from .scoring import verdict
 
 
+class QOJStartPending(VPError):
+    """Check for an existing participation without making another start request."""
+
+
 class QOJ:
     def __init__(self, url: str, account: dict):
         self.url = url
@@ -128,10 +132,13 @@ class QOJ:
                 return int(cells[-1].get_text(strip=True)) * 60
         return None
 
-    def _registration(self, first=None, duration: int | None = None) -> tuple[float, int] | None:
+    def _registration(self, first=None, duration: int | None = None, *,
+                      latest_only: bool = False) -> tuple[float, int] | None:
         soup = first or self._page("/registrants", show_unofficial="true")
-        last = max([1] + [int(m[1]) for a in soup.select("a[href]")
-                          if (m := re.search(r"[?&]page=(\d+)", a["href"]))])
+        last = 1
+        if not latest_only:
+            last = max([1] + [int(m[1]) for a in soup.select("a[href]")
+                              if (m := re.search(r"[?&]page=(\d+)", a["href"]))])
         for page in [1] + list(range(last, 1, -1)):
             if page != 1:
                 soup = self._page("/registrants", show_unofficial="true", page=page)
@@ -142,8 +149,7 @@ class QOJ:
                 if len(cells) not in (3, 5) or has_virtual_table and len(cells) != 3:
                     continue
                 user = cells[1].select_one('.uoj-username, a[href*="/user/profile/"]')
-                user_id = urlsplit(user["href"]).path.rsplit("/", 1)[-1] if user and user.get("href") else user.get_text(strip=True) if user else ""
-                if user_id != self.handle:
+                if qoj_account_name(user) != self.handle:
                     continue
                 date_cell = cells[2] if len(cells) == 3 else cells[-2]
                 node = date_cell.select_one("time[datetime]")
@@ -164,19 +170,82 @@ class QOJ:
         return bool(self.handle and nav and any(qoj_account_name(node) == self.handle
                                                 for node in nav.select("a[href], .uoj-username")))
 
+    def _clock_start(self, page: BeautifulSoup, duration: int) -> float | None:
+        """Verify a personal VP using two matching QOJ clocks if the registry lags."""
+        def end_time(soup):
+            if not self._matches_account(soup) or soup.select_one("form#form-regvir"):
+                return None
+            clock = soup.select_one(".card .countdown[data-rest]")
+            if not clock or not re.fullmatch(r"[0-9]+", clock["data-rest"]):
+                return None
+            heading = clock.find_parent(class_="card").select_one(".card-header")
+            if not heading or heading.get_text(" ", strip=True) != "Contest ends in":
+                return None
+            remaining = int(clock["data-rest"])
+            server = soup.find("p", string=re.compile(r"^\s*Server Time:"))
+            match = re.fullmatch(r"Server Time:\s*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \(UTC\+8\)",
+                                 server.get_text(strip=True)) if server else None
+            if match and 0 < remaining <= duration:
+                return timestamp(match[1]) + remaining
+            return None
+
+        end = end_time(page)
+        if end is None or end <= time.time():
+            return None
+        standings = self._page("/standings", show_unofficial="true")
+        if end_time(standings) != end:
+            return None
+        html = str(standings)
+        if str(js_value(html, "contest_id")) != self.id or js_value(html, "my_name") != self.handle:
+            return None
+        # Type 2 is a virtual participant. An official contest can also have
+        # a countdown, so the clock by itself is insufficient.
+        rows = js_value(html, "standings")
+        if isinstance(rows, list) and any(
+                isinstance(row, list) and len(row) > 2 and isinstance(row[2], list) and len(row[2]) > 2
+                and row[2][0] == self.handle and row[2][2] == 2 for row in rows):
+            return end - duration
+        return None
+
+    def resume_pending_start(self, contest: Contest) -> float | None:
+        """Check for a browser start or a delayed confirmation without posting."""
+        page = self._page()
+        if not self._matches_account(page):
+            raise VPError("The QOJ account changed while waiting for the VP.")
+        return self._active_start(contest, page)
+
+    def _active_start(self, contest: Contest, page: BeautifulSoup) -> float | None:
+        current = self._registration(duration=contest.rules.duration, latest_only=True)
+        if current and current[0] <= time.time() < current[0] + current[1]:
+            self.start_time, contest.rules.duration = current
+        else:
+            self.start_time = self._clock_start(page, contest.rules.duration)
+        return self.start_time
+
     def start(self, contest: Contest) -> float:
-        current = self._registration(duration=contest.rules.duration)
+        try:
+            current = self._registration(duration=contest.rules.duration)
+        except VPError:
+            # An unavailable registry is not evidence that a new VP is safe.
+            self.start_time = self._clock_start(self._page(), contest.rules.duration)
+            if self.start_time is None:
+                raise
+            return self.start_time
         soup = self._page()
         if not self._matches_account(soup):
             raise VPError("The QOJ login cookie does not belong to the configured handle.")
-        if current and time.time() < current[0] + current[1]:
+        if current and current[0] <= time.time() < current[0] + current[1]:
             self.start_time = current[0]
             contest.rules.duration = current[1]
             return self.start_time
         form = soup.select_one("form#form-regvir")
         if form is None:
             # The user may have started in the browser just after the first read.
-            current = current or self._registration(duration=contest.rules.duration)
+            active = self._active_start(contest, soup)
+            if active is not None:
+                return active
+            if soup.select_one(".countdown[data-rest]"):
+                raise QOJStartPending("QOJ has a countdown but could not verify your personal VP start.")
             if current:
                 self.start_time = current[0]
                 contest.rules.duration = current[1]
@@ -206,27 +275,33 @@ class QOJ:
             if delay:
                 time.sleep(delay)
             try:
-                confirmed = self._registration(duration=contest.rules.duration)
+                # Fresh registrations appear first. Avoid walking the whole
+                # historical registry on every retry.
+                if delay:
+                    confirmed = self._registration(duration=contest.rules.duration, latest_only=True)
+                else:
+                    confirmed = self._registration(duration=contest.rules.duration)
                 registration_error = None
             except VPError as exc:
                 registration_error = exc
                 continue
-            if confirmed and (not current or confirmed[0] > current[0]):
+            if (confirmed and confirmed[0] <= time.time() < confirmed[0] + confirmed[1]
+                    and (not current or confirmed[0] > current[0])):
                 self.start_time = confirmed[0]
                 contest.rules.duration = confirmed[1]
                 return self.start_time
             if site_message:
                 break
         registry_hint = f"Check your registration in the browser at {self.url}/registrants."
-        if post_error:
-            raise VPError(f"{post_error} {registry_hint}") from post_error
         if site_message:
             raise VPError(f"QOJ could not start the VP: {site_message}")
+        if post_error:
+            raise QOJStartPending(f"{post_error} {registry_hint}") from post_error
         if registration_error:
-            raise VPError(f"The native VP start could not be verified: {registration_error}. {registry_hint}")
+            raise QOJStartPending(f"The native VP start could not be verified: {registration_error}. {registry_hint}")
         if current and confirmed and confirmed[0] <= current[0]:
-            raise VPError("QOJ did not create a new native VP; the old participation is already finished.")
-        raise VPError(f"QOJ did not confirm a VP start time in the account registration record. {registry_hint}")
+            raise QOJStartPending("QOJ did not create a new native VP; the old participation is already finished.")
+        raise QOJStartPending(f"QOJ did not confirm a VP start time in the account registration record. {registry_hint}")
 
     @staticmethod
     def _start_message(response) -> str:
@@ -288,7 +363,10 @@ class QOJ:
                     # attached to this native contest, marked by the # link.
                     if self._relative_start_verified != self.start_time:
                         current = self._registration(duration=contest.rules.duration)
-                        if not current or current[0] != self.start_time:
+                        verified = current is not None and current[0] == self.start_time
+                        if contest.platform == "qoj" and (not current or current[0] < self.start_time):
+                            verified = self._clock_start(self._page(), contest.rules.duration) == self.start_time
+                        if not verified:
                             raise VPError("The current native QOJ VP start no longer matches this session.")
                         self._relative_start_verified = self.start_time
                     at = seconds(cells[-1].get_text(strip=True))

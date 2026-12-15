@@ -347,9 +347,12 @@ def archive_submissions(runs: list, metadata: dict, contest: Contest) -> list[Su
     problems = metadata.get("problem_ids") or {str(i): label for i, label in enumerate(metadata["problems"])}
     result = []
     seen = set()
-    legacy = bool(runs and metadata.get("legacy_team_flags") and all(
-        isinstance(r, dict) and "id" not in r and "submission_id" not in r
-        and r.get("status") in ("ACCEPTED", "REJECTED") for r in runs))
+    # Some millisecond exports also omit IDs. Row order distinguishes even
+    # identical attempts without conflating the format with the old seconds feed.
+    anonymous = bool(runs) and all(
+        isinstance(r, dict) and "id" not in r and "submission_id" not in r for r in runs)
+    legacy = anonymous and metadata.get("legacy_team_flags") and all(
+        r.get("status") in ("ACCEPTED", "REJECTED") for r in runs)
     minute_precision = legacy and all(type(r.get("timestamp")) is int and r["timestamp"] % 60 == 0 for r in runs)
     try:
         for index, run in enumerate(runs, 1):
@@ -359,9 +362,13 @@ def archive_submissions(runs: list, metadata: dict, contest: Contest) -> list[Su
             # still requires every participant's scoring events to agree.
             if team not in teams:
                 continue
-            sid = str(index if legacy else run.get("submission_id", run.get("id", "")))
+            sid = str(index if anonymous else run.get("submission_id", run.get("id", "")))
             problem = problems[str(run["problem_id"])]
             at = float(run["timestamp"]) if legacy else float(run["timestamp"]) / 1000
+            if anonymous and not legacy and at == contest.rules.duration:
+                # The closing instant is outside the scoring window. The full
+                # replay must still reproduce the published final standings.
+                continue
             if minute_precision:
                 # The published minute has no seconds. Release it at the end of
                 # that minute unless an exact original timestamp is verified.

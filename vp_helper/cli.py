@@ -21,6 +21,7 @@ from .models import Contest, Reference, Submission, VPError
 from .browser_login import browser_fields, is_ucup_team, refresh_browser_account, resolve_qoj_account
 from .history_lines import enrich_history
 from .parsing import UCUP_HOST, contest_url, contest_id_url
+from .qoj import QOJ, QOJStartPending
 from .receipts import ReceiptReader
 from .scoring import medal_lines, rank_of, rank_label, prize_of, recent_submissions, revealed_problems, score_submissions, statistics, submission_history
 from .storage import config_directory, desktop, file_lock, read_history, read_json, state_directory, update_history, write_json
@@ -35,7 +36,6 @@ def adapter(url: str, config: dict):
         from .ucup import UCup
         return UCup(canonical, config.get("ucup", {}))
     if platform == "qoj":
-        from .qoj import QOJ
         return QOJ(canonical, config.get("qoj", {}))
     from .gym import Gym
     return Gym(canonical, config.get(platform, config.get("gym", {})))
@@ -192,6 +192,18 @@ def launch(state_path: Path, state: dict) -> None:
     attach(name)
 
 
+def wait_for_qoj_start(api: QOJ, contest: Contest) -> float:
+    console.print(f"Checking QOJ for {api.handle}'s VP. If Start is still shown, click it at {api.url}", markup=False)
+    console.print("Waiting up to 3 minutes. Ctrl+C stops the local check.", markup=False)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        started = api.resume_pending_start(contest)
+        if started is not None:
+            return started
+        time.sleep(3)
+    raise VPError(f"QOJ has not confirmed {api.handle}'s start. Check {api.url}/registrants.")
+
+
 def prepare_start(url: str) -> tuple[Path, dict]:
     if sys.platform != "linux":
         raise VPError("vp is supported on Ubuntu only.")
@@ -250,7 +262,10 @@ def prepare_start(url: str) -> tuple[Path, dict]:
             api.web.pdf(pdf, directory / name)
         message = "Using the registered UCup contest window…" if official else "Starting and verifying native virtual participation…"
         console.print(message, markup=False)
-        started = api.start(contest)
+        try:
+            started = api.start(contest)
+        except QOJStartPending:
+            started = wait_for_qoj_start(api, contest)
         prefix = "ucup" if official else "vp-" + platform
         name = f"{prefix}-{contest.contest_id}-{int(started)}"
         path = state_root / (name + ".json")
