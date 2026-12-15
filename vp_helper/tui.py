@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from rich import box
@@ -33,7 +34,12 @@ class Dashboard:
     message: str = ""
     revealed: frozenset[str] | None = None
 
-    def fixed(self, width: int):
+    @property
+    def prize_label(self) -> str:
+        return {"Gold": "Gold Prize", "Silver": "Silver Prize", "Bronze": "Bronze Prize",
+                "None": "No Prize", "Unknown": "Unknown"}.get(self.prize, self.prize)
+
+    def scoreboard(self, width: int):
         # Equal side columns keep the contest title at the screen's center.
         sides = min(30, max(19, (width - 8) // 3))
         heading = Table.grid(expand=True, padding=0)
@@ -41,17 +47,17 @@ class Dashboard:
         heading.add_column(width=sides, no_wrap=True)
         heading.add_column(ratio=1, justify="center", no_wrap=True, overflow="ellipsis")
         heading.add_column(width=sides, justify="right", no_wrap=True)
-        prize = {"Gold": "Gold Prize", "Silver": "Silver Prize", "Bronze": "Bronze Prize",
-                 "None": "No Prize", "Unknown": "Unknown"}.get(self.prize, self.prize)
-        result = self.rank + (f"\n{prize}" if prize else "")
+        result = self.rank + (f"\n{self.prize_label}" if self.prize else "")
         heading.add_row(Text(f" {clock(min(self.elapsed, self.contest.rules.duration))} / {clock(self.contest.rules.duration)}", style="bold default"),
                         Text(self.contest.name, style="bold"), Text(self.contest.extra.get("ranking_group_label", ""), style="dim"))
-        table = Table(box=SCORE_BOX, padding=(0, 1), style="default",
+        # Reserve room for three-digit counts before adding cell padding.
+        padded = width >= 45 + 6 * len(self.contest.problems)
+        table = Table(box=SCORE_BOX, padding=(0, int(padded)), style="default",
                       header_style="bold black on #eeeeee", border_style="#bbbbbb",
                       show_edge=False, expand=True)
         for label in ("rank", "team", "solved", "penalty", *self.contest.problems):
             table.add_column(label, justify="left" if label == "team" else "center",
-                             no_wrap=label == "rank", min_width=12 if label == "rank" else None)
+                             no_wrap=label == "rank", min_width=12 if label == "rank" and padded else None)
         cells = []
         for label in self.contest.problems:
             c = self.me.cells[label]
@@ -76,11 +82,27 @@ class Dashboard:
             for key in ("submitted", "attempted", "accepted"):
                 table.add_row("", key, "", "", *(str(self.stats[key][p]) if self.stats else "—"
                                                  for p in self.contest.problems))
+        if self.contest.rules.problem_reveal_count:
+            return heading, Group(table, self.public_statistics())
+        return heading, table
+
+    def fixed(self, width: int):
+        heading, table = self.scoreboard(width)
+        return Group(heading, Text(" "), table, Text(" "), self.record_header())
+
+    def summary(self, rows: int):
+        elapsed = clock(min(self.elapsed, self.contest.rules.duration))
+        penalty = self.me.penalty if self.me.results_complete else "?"
+        title = Text(f"{elapsed}  {self.contest.name}", style="bold", no_wrap=True)
+        score = Text(f"rank {self.rank}   solved {self.me.solved}   penalty {penalty}", no_wrap=True)
+        if self.prize and rows > 2:
+            score.append("\n" + self.prize_label)
+        return Group(title, score)
+
+    def record_header(self):
         labels = self._record_table()
         labels.add_row("problem", "submission", "time", "result", style="bold black on #eeeeee")
-        if self.contest.rules.problem_reveal_count:
-            return Group(heading, Text(" "), table, self.public_statistics(), Text(" "), labels)
-        return Group(heading, Text(" "), table, Text(" "), labels)
+        return labels
 
     def public_statistics(self):
         visible = self.revealed or frozenset()
@@ -146,6 +168,7 @@ class TerminalDashboard:
         self.page_size = 1
         self.total_lines = 0
         self.pairs = {}
+        self._size = None
 
     def __enter__(self):
         import curses
@@ -224,7 +247,9 @@ class TerminalDashboard:
                 return True
             if key in (ord("q"), ord("Q")):
                 return False
-            if key in (c.KEY_UP, ord("k")):
+            if key in (c.KEY_RESIZE, 12):  # Ctrl+L also forces a full repaint.
+                self._size = None
+            elif key in (c.KEY_UP, ord("k")):
                 self.offset -= 1
             elif key in (c.KEY_DOWN, ord("j")):
                 self.offset += 1
@@ -268,33 +293,67 @@ class TerminalDashboard:
             if column >= width:
                 break
 
+    def _begin_frame(self):
+        # A fast sequence of drags can coalesce resize notifications. Use the
+        # pane's own tty, and invalidate ncurses' physical screen only on resize.
+        try:
+            columns, rows = os.get_terminal_size()
+            if rows > 0 and columns > 0 and (rows, columns) != self.screen.getmaxyx():
+                self.curses.resizeterm(rows, columns)
+        except (OSError, self.curses.error):
+            pass
+        size = self.screen.getmaxyx()
+        if size != self._size:
+            self.screen.clear()
+            self._size = size
+        else:
+            self.screen.erase()
+        return size
+
+    def _fixed_lines(self, dashboard: Dashboard, width: int, rows: int):
+        lines = []
+        if width >= 28 + 4 * len(dashboard.contest.problems):
+            heading, table = dashboard.scoreboard(width)
+            title = self._lines(heading, width)
+            scores = self._lines(table, width)
+            # Drop both blank rows before dropping the submission header.
+            gap = [[]] if len(title) + len(scores) + 3 <= rows else []
+            lines = title + gap + scores + gap
+        if not lines or len(lines) > rows:
+            lines = self._lines(dashboard.summary(rows), width)
+        if len(lines) < rows:
+            lines.extend(self._lines(dashboard.record_header(), width))
+        return lines
+
     def update(self, dashboard: Dashboard):
-        height, width = self.screen.getmaxyx()
-        self.screen.erase()
-        if height < 12 or width < 45:
-            self._draw(0, self._lines(Text("Enlarge the score pane to view submissions."), width)[0], width)
+        height, width = self._begin_frame()
+        if height < 4 or width < 45:
+            hint = Text("Enlarge the score pane.", no_wrap=True, overflow="ellipsis")
+            self._draw(0, self._lines(hint, width)[0], width)
             self.screen.refresh()
             return
-        content_width = min(160, width - 4)
+        content_width = width if width < 84 else min(160, width - 4)
         left = (width - content_width) // 2
-        fixed = self._lines(dashboard.fixed(content_width), content_width)
+        # Keep a real submission row and the status line even in a short pane.
+        fixed = self._fixed_lines(dashboard, content_width, height - 2)
+        show_keys = height >= len(fixed) + 3
+        footer_row = height - 1 - int(show_keys)
         records = self._lines(dashboard.records(), content_width)
-        self.page_size = max(1, height - len(fixed) - 2)
+        self.page_size = footer_row - len(fixed)
         self.total_lines = len(records)
         self.offset = min(self.offset, max(0, len(records) - self.page_size))
-        for row, segments in enumerate(fixed[:height - 2]):
+        for row, segments in enumerate(fixed):
             self._draw(row, segments, content_width, left)
         for row, segments in enumerate(records[self.offset:self.offset + self.page_size], start=len(fixed)):
-            if row < height - 2:
-                self._draw(row, segments, content_width, left)
+            self._draw(row, segments, content_width, left)
         last = min(self.offset + self.page_size, len(dashboard.submissions))
         first = self.offset + 1 if dashboard.submissions else 0
         footer = Table.grid(expand=True, padding=(0, 1))
         footer.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
         footer.add_column(justify="right", no_wrap=True)
         footer.add_row(Text(dashboard.message, style="#666666"), Text(f"{first}–{last} / {len(dashboard.submissions)}", style="#666666"))
-        self._draw(height - 2, self._lines(footer, content_width)[0], content_width, left)
-        keys = Text("↑/↓ scroll · PgUp/PgDn · Home/End", style="#999999", no_wrap=True, overflow="ellipsis")
-        self._draw(height - 1, self._lines(keys, content_width)[0], content_width, left)
-        self.screen.noutrefresh()
-        self.curses.doupdate()
+        self._draw(footer_row, self._lines(footer, content_width)[0], content_width, left)
+        if show_keys:
+            keys = Text("↑/↓ scroll · PgUp/PgDn · Home/End", style="#999999", no_wrap=True, overflow="ellipsis")
+            self._draw(height - 1, self._lines(keys, content_width)[0], content_width, left)
+        self.screen.refresh()

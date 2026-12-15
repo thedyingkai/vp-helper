@@ -175,7 +175,10 @@ def launch(state_path: Path, state: dict) -> None:
     # A percentage split (-p) cannot be resolved on a session that has no client
     # yet: tmux aborts with "size missing".  Give the session the real terminal
     # geometry and split by an absolute number of lines instead.
-    columns, rows = shutil.get_terminal_size(fallback=(80, 24))
+    try:
+        columns, rows = os.get_terminal_size()
+    except OSError:
+        columns, rows = 80, 24
     shell_rows = max(4, rows * 3 // 10)
     subprocess.run(["tmux", "new-session", "-d", "-s", name,
                     "-x", str(columns), "-y", str(rows), "-c", directory, monitor], check=True)
@@ -311,6 +314,10 @@ def poll(api, contest: Contest, elapsed: float, refresh_reference: bool = False)
 
 
 def monitor(path: Path) -> None:
+    # An existing tmux server may pass the dimensions of an earlier shell.
+    # ncurses treats these as overrides even after the pane is resized.
+    os.environ.pop("LINES", None)
+    os.environ.pop("COLUMNS", None)
     # tmux's default "screen" terminfo only exposes eight colors. Its terminal
     # supports the 256-color palette needed for orange and purple practice rows.
     if os.environ.get("TMUX") and os.environ.get("TERM") in ("screen", "tmux"):
